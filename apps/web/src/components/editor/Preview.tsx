@@ -65,7 +65,6 @@ import {
   applyEffectsToFrame,
   getTransitionAtTime,
   setImageLoadCallback,
-  renderTransitionFrame,
   renderTransitionCanvas,
   getAnimatedTransform,
   applyEmphasisAnimation,
@@ -188,6 +187,119 @@ const applyStabilizationTransform = (
       sourceHeight: frameHeight,
     },
   ) as ClipTransform;
+};
+
+// Pre-composite one side of a transition (outgoing or incoming) onto a
+// canvas-sized buffer, applying the exact same per-clip pipeline the normal
+// (non-transition) render uses: keyframe/animated transform, emphasis (Ken
+// Burns) animation, stabilization and fit/letterbox. Without this the blend
+// receives the raw source frame, so any scale/position/emphasis a clip has is
+// dropped for the duration of the transition and the picture visibly jumps
+// ("忽大忽小") at every cut. The engine then blends two already-composited,
+// engine-sized buffers, so its internal letterbox becomes a no-op.
+const composeTransitionSide = (
+  target: OffscreenCanvas,
+  frame: Parameters<typeof drawFrameWithTransform>[1],
+  clip: Track["clips"][number] | undefined,
+  time: number,
+  canvasWidth: number,
+  canvasHeight: number,
+): OffscreenCanvas => {
+  const targetCtx = target.getContext(
+    "2d",
+  ) as unknown as CanvasRenderingContext2D | null;
+  if (!targetCtx) return target;
+
+  targetCtx.clearRect(0, 0, canvasWidth, canvasHeight);
+
+  if (!clip) {
+    // No clip metadata available — fall back to a plain contain draw, which
+    // matches the transition engine's previous behaviour.
+    drawFrameWithTransform(
+      targetCtx,
+      frame,
+      undefined,
+      canvasWidth,
+      canvasHeight,
+    );
+    return target;
+  }
+
+  const clipLocalTime = time - clip.startTime;
+  const speedEngine = getSpeedEngine();
+  const adjustedLocalTime = speedEngine.getSourceTimeAtPlaybackTime(
+    clip.id,
+    clipLocalTime,
+  );
+  const sourceTime = Math.max(
+    clip.inPoint,
+    Math.min(clip.outPoint, clip.inPoint + adjustedLocalTime),
+  );
+
+  let animatedTransform = getAnimatedTransform(
+    (clip.transform as ClipTransform) || DEFAULT_TRANSFORM,
+    clip.keyframes,
+    clipLocalTime,
+  );
+
+  if (clip.emphasisAnimation && clip.emphasisAnimation.type !== "none") {
+    const emphasisState = applyEmphasisAnimation(
+      clip.emphasisAnimation,
+      clipLocalTime,
+    );
+    animatedTransform = {
+      ...animatedTransform,
+      opacity: animatedTransform.opacity * emphasisState.opacity,
+      scale: {
+        x:
+          animatedTransform.scale.x *
+          emphasisState.scale *
+          emphasisState.scaleX,
+        y:
+          animatedTransform.scale.y *
+          emphasisState.scale *
+          emphasisState.scaleY,
+      },
+      position: {
+        x: animatedTransform.position.x + emphasisState.offsetX * canvasWidth,
+        y: animatedTransform.position.y + emphasisState.offsetY * canvasHeight,
+      },
+      rotation: animatedTransform.rotation + emphasisState.rotation,
+    };
+  }
+
+  let frameWidth = canvasWidth;
+  let frameHeight = canvasHeight;
+  if (
+    typeof HTMLVideoElement !== "undefined" &&
+    frame instanceof HTMLVideoElement
+  ) {
+    frameWidth = frame.videoWidth || canvasWidth;
+    frameHeight = frame.videoHeight || canvasHeight;
+  } else {
+    const dims = frame as { width?: number; height?: number };
+    frameWidth = dims.width ?? canvasWidth;
+    frameHeight = dims.height ?? canvasHeight;
+  }
+
+  const stabilizedTransform = applyStabilizationTransform(
+    clip,
+    animatedTransform,
+    sourceTime,
+    canvasWidth,
+    canvasHeight,
+    frameWidth,
+    frameHeight,
+  );
+
+  drawFrameWithTransform(
+    targetCtx,
+    frame,
+    stabilizedTransform,
+    canvasWidth,
+    canvasHeight,
+  );
+  return target;
 };
 
 // The WebGPU renderer maps a layer's texture onto a full-canvas quad, so a
@@ -452,6 +564,28 @@ export const Preview: React.FC = () => {
   const lastPreviewRenderTimeRef = useRef(0);
   const offscreenCtxRef = useRef<OffscreenCanvasRenderingContext2D | null>(
     null,
+  );
+  // Reusable per-side buffers used to pre-composite the two clips of a
+  // transition with their transform/emphasis before blending (see
+  // composeTransitionSide). Kept across frames to avoid per-frame allocation.
+  const transitionSideARef = useRef<OffscreenCanvas | null>(null);
+  const transitionSideBRef = useRef<OffscreenCanvas | null>(null);
+  const getTransitionSideCanvas = useCallback(
+    (
+      ref: React.MutableRefObject<OffscreenCanvas | null>,
+      width: number,
+      height: number,
+    ): OffscreenCanvas => {
+      if (
+        !ref.current ||
+        ref.current.width !== width ||
+        ref.current.height !== height
+      ) {
+        ref.current = new OffscreenCanvas(width, height);
+      }
+      return ref.current;
+    },
+    [],
   );
 
   // Native video element for hardware-accelerated playback (much faster for 4K)
@@ -1874,10 +2008,44 @@ export const Preview: React.FC = () => {
                 ? processedIncoming
                 : incomingFrame;
 
-            const blendedFrame = await renderTransitionFrame(
-              transitionInfo,
+            const resolveClipById = (id: string) => {
+              for (const track of timelineTracks) {
+                const found = track.clips.find((c) => c.id === id);
+                if (found) return found;
+              }
+              return undefined;
+            };
+            const scrubSideA = composeTransitionSide(
+              getTransitionSideCanvas(
+                transitionSideARef,
+                canvas.width,
+                canvas.height,
+              ),
               validOutgoing,
+              resolveClipById(transitionInfo.clipA.id),
+              time,
+              canvas.width,
+              canvas.height,
+            );
+            const scrubSideB = composeTransitionSide(
+              getTransitionSideCanvas(
+                transitionSideBRef,
+                canvas.width,
+                canvas.height,
+              ),
               validIncoming,
+              resolveClipById(transitionInfo.clipB.id),
+              time,
+              canvas.width,
+              canvas.height,
+            );
+            const blendedSource = await renderTransitionCanvas(
+              transitionInfo,
+              scrubSideA,
+              scrubSideB,
+            );
+            const blendedFrame = await createImageBitmap(
+              blendedSource as ImageBitmapSource,
             );
 
             if (
@@ -2870,10 +3038,34 @@ export const Preview: React.FC = () => {
               if (outgoingVideo.paused) outgoingVideo.play().catch(() => {});
               if (incomingVideo.paused) incomingVideo.play().catch(() => {});
 
+              const sideA = composeTransitionSide(
+                getTransitionSideCanvas(
+                  transitionSideARef,
+                  canvas.width,
+                  canvas.height,
+                ),
+                outgoingVideo,
+                outgoingClip.clip,
+                currentPlayhead,
+                canvas.width,
+                canvas.height,
+              );
+              const sideB = composeTransitionSide(
+                getTransitionSideCanvas(
+                  transitionSideBRef,
+                  canvas.width,
+                  canvas.height,
+                ),
+                incomingVideo,
+                incomingClip.clip,
+                currentPlayhead,
+                canvas.width,
+                canvas.height,
+              );
               const blended = await renderTransitionCanvas(
                 transitionInfo,
-                outgoingVideo,
-                incomingVideo,
+                sideA,
+                sideB,
               );
               if (!isActive || !nativePlaybackActiveRef.current) return;
               ctx.fillStyle = previewBgRef.current;
@@ -4094,10 +4286,34 @@ export const Preview: React.FC = () => {
 
               if (outgoing && incoming) {
                 try {
+                  const sideAMulti = composeTransitionSide(
+                    getTransitionSideCanvas(
+                      transitionSideARef,
+                      canvas.width,
+                      canvas.height,
+                    ),
+                    outgoing,
+                    aLookup.clip,
+                    currentPlayhead,
+                    canvas.width,
+                    canvas.height,
+                  );
+                  const sideBMulti = composeTransitionSide(
+                    getTransitionSideCanvas(
+                      transitionSideBRef,
+                      canvas.width,
+                      canvas.height,
+                    ),
+                    incoming,
+                    bLookup.clip,
+                    currentPlayhead,
+                    canvas.width,
+                    canvas.height,
+                  );
                   const blended = await renderTransitionCanvas(
                     transitionInfoMulti,
-                    outgoing,
-                    incoming,
+                    sideAMulti,
+                    sideBMulti,
                   );
 
                   ctx.fillStyle = previewBgRef.current;
