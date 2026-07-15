@@ -623,12 +623,28 @@ export class ActionExecutor {
             inPoint: clip.inPoint + splitOffset,
           };
 
-          timeline.tracks = timeline.tracks.map((track: MutableTrack) => ({
-            ...track,
-            clips: track.clips.flatMap((c: MutableClip) =>
-              c.id === params.clipId ? [clip1, clip2] : [c],
-            ),
-          }));
+          timeline.tracks = timeline.tracks.map((track: MutableTrack) => {
+            if (!track.clips.some((c: MutableClip) => c.id === params.clipId)) {
+              return track;
+            }
+            return {
+              ...track,
+              clips: track.clips.flatMap((c: MutableClip) =>
+                c.id === params.clipId ? [clip1, clip2] : [c],
+              ),
+              // The original clip kept its id as clip1 (the first half), so an
+              // incoming transition (clipBId === original) stays valid. But an
+              // outgoing transition (clipAId === original) must now start from
+              // clip2 — the second half — which is the clip actually adjacent
+              // to the next clip. Without this remap the transition centers on
+              // the split point mid-timeline and blends the wrong frames.
+              transitions: track.transitions.map((tr) =>
+                tr.clipAId === params.clipId
+                  ? { ...tr, clipAId: clip2.id }
+                  : tr,
+              ),
+            };
+          });
 
           this.lastAddedIds.set("clip", clip2.id);
         }
@@ -642,17 +658,46 @@ export class ActionExecutor {
         const origMediaId = params.originalClip.mediaId;
         timeline.tracks = timeline.tracks.map((track: MutableTrack) => {
           if (track.id === params.originalClip.trackId) {
+            const removedClipIds = new Set<string>();
             const filteredClips = track.clips.filter((c: MutableClip) => {
-              if (c.id === params.clipId) return false;
+              if (c.id === params.clipId) {
+                removedClipIds.add(c.id);
+                return false;
+              }
               if (c.mediaId === origMediaId) {
                 const clipEnd = c.startTime + c.duration;
                 if (c.startTime >= origStart && clipEnd <= origEnd) {
+                  removedClipIds.add(c.id);
                   return false;
                 }
               }
               return true;
             });
-            return { ...track, clips: [...filteredClips, params.originalClip] };
+            // Point any transition that referenced one of the removed halves
+            // back at the restored original clip, then drop duplicates that
+            // collapse onto the same clip pair (e.g. a former mid-cut pair).
+            const remappedTransitions = track.transitions.map((tr) => ({
+              ...tr,
+              clipAId: removedClipIds.has(tr.clipAId)
+                ? params.originalClip.id
+                : tr.clipAId,
+              clipBId: removedClipIds.has(tr.clipBId)
+                ? params.originalClip.id
+                : tr.clipBId,
+            }));
+            const seenPairs = new Set<string>();
+            const dedupedTransitions = remappedTransitions.filter((tr) => {
+              if (tr.clipAId === tr.clipBId) return false;
+              const pairKey = `${tr.clipAId}->${tr.clipBId}`;
+              if (seenPairs.has(pairKey)) return false;
+              seenPairs.add(pairKey);
+              return true;
+            });
+            return {
+              ...track,
+              clips: [...filteredClips, params.originalClip],
+              transitions: dedupedTransitions,
+            };
           }
           return track;
         });
